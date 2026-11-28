@@ -114,14 +114,15 @@ val androidSdkPath =
 
 // Android NDK prebuilts are split by host OS/CPU. Keep this resolver here so
 // native lint/format tasks work on Linux, macOS, and Windows contributors' machines.
-fun hostNdkPrebuiltDir(): String {
+fun hostNdkPrebuiltDirs(): List<String> {
     val os = System.getProperty("os.name").lowercase()
     val arch = System.getProperty("os.arch").lowercase()
     return when {
-        os.contains("windows") -> "windows-x86_64"
-        os.contains("mac") && (arch == "aarch64" || arch == "arm64") -> "darwin-aarch64"
-        os.contains("mac") -> "darwin-x86_64"
-        else -> "linux-x86_64"
+        os.contains("windows") -> listOf("windows-x86_64")
+        os.contains("mac") && (arch == "aarch64" || arch == "arm64") ->
+            listOf("darwin-aarch64", "darwin-x86_64")
+        os.contains("mac") -> listOf("darwin-x86_64")
+        else -> listOf("linux-x86_64")
     }
 }
 
@@ -130,12 +131,16 @@ fun hostNdkPrebuiltDir(): String {
 fun findAndroidNdkTool(name: String): File? {
     val ndkRoot = androidSdkPath?.let { file(it).resolve("ndk") } ?: return null
     val isWindows = System.getProperty("os.name").lowercase().contains("windows")
-    val prebuiltDir = hostNdkPrebuiltDir()
+    val prebuiltDirs = hostNdkPrebuiltDirs()
     val candidates = if (isWindows) listOf("$name.cmd", "$name.exe", name) else listOf(name)
     return ndkRoot
         .listFiles()
         ?.sortedByDescending { it.name }
-        ?.flatMap { ndk -> candidates.map { candidate -> ndk.resolve("toolchains/llvm/prebuilt/$prebuiltDir/bin/$candidate") } }
+        ?.flatMap { ndk ->
+            prebuiltDirs.flatMap { prebuiltDir ->
+                candidates.map { candidate -> ndk.resolve("toolchains/llvm/prebuilt/$prebuiltDir/bin/$candidate") }
+            }
+        }
         ?.firstOrNull { it.isFile }
 }
 
