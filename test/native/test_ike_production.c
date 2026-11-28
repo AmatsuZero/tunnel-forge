@@ -11,7 +11,272 @@ void tunnel_engine_log(int prio, const char *tag, const char *fmt, ...) {
   (void)tag;
   (void)fmt;
 }
+
+static size_t fixture_encrypt(ike_session_t *ike, uint8_t *wire, uint32_t mid, uint8_t exch, uint8_t flags,
+                              const uint8_t *plain, size_t len, const uint8_t *iv_in) {
+  uint8_t key[24], iv[16];
+  size_t block = ike->p1_aes ? 16 : 8, enc_len = 0;
+  if (ike->p1_aes) {
+    assert(derive_aes128_key(ike->skeyid_e, key) == 0);
+    qm_first_iv_aes(ike->iv_phase1, mid, iv);
+  } else {
+    assert(derive_3des_key(ike->skeyid_e, key) == 0);
+    qm_first_iv_sha1(ike->iv_phase1, mid, iv);
+  }
+  if (iv_in)
+    memcpy(iv, iv_in, block);
+  memset(wire, 0, 4);
+  memcpy(wire + 4, ike->icookie, 8);
+  memcpy(wire + 12, ike->rcookie, 8);
+  wire[20] = IKE_PT_HASH;
+  wire[21] = 0x10;
+  wire[22] = exch;
+  wire[23] = IKE_FLAG_ENC | flags;
+  util_write_be32(wire + 24, mid);
+  int rc = ike->p1_aes ? isakmp_aes128_encrypt(key, iv, plain, len, wire + 32, &enc_len)
+                       : isakmp_3des_encrypt(key, iv, plain, len, wire + 32, &enc_len);
+  assert(rc == 0);
+  util_write_be32(wire + 28, 28 + enc_len);
+  return 32 + enc_len;
+}
+
+static size_t fixture_hash1_packet(ike_session_t *ike, uint8_t *wire, uint32_t mid, uint8_t exch, uint8_t flags,
+                                   uint8_t *plain, size_t len, int corrupt) {
+  uint8_t input[512];
+  assert(len <= sizeof(input));
+  util_write_be32(input, mid);
+  memcpy(input + 4, plain + 24, len - 24);
+  assert(prf_hmac_sha1(ike->skeyid_a, 20, input, len - 20, plain + 4) == 0);
+  if (corrupt)
+    plain[4] ^= 1;
+  return fixture_encrypt(ike, wire, mid, exch, flags, plain, len, NULL);
+}
+
+static size_t fixture_info(ike_session_t *ike, uint8_t *wire, uint32_t mid, int is_delete, uint32_t spi, int corrupt) {
+  uint8_t plain[40] = {0};
+  plain[0] = is_delete ? IKE_PT_DELETE : IKE_PT_NOTIFY;
+  util_write_be16(plain + 2, 24);
+  util_write_be16(plain + 26, 16);
+  util_write_be32(plain + 28, 1);
+  plain[32] = 3;
+  plain[33] = 4;
+  util_write_be16(plain + 34, is_delete ? 1 : 16384);
+  util_write_be32(plain + 36, spi);
+  return fixture_hash1_packet(ike, wire, mid, IKE_EXCH_INFO, 0, plain, sizeof(plain), corrupt);
+}
+
+static void test_qm_commit_ack_in_quick_mode(int aes) {
+  int client = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  int peer = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  assert(client >= 0 && peer >= 0);
+  struct sockaddr_in client_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct sockaddr_in peer_addr = client_addr;
+  socklen_t client_len = sizeof(client_addr), peer_len = sizeof(peer_addr);
+  assert(bind(client, (struct sockaddr *)&client_addr, client_len) == 0);
+  assert(bind(peer, (struct sockaddr *)&peer_addr, peer_len) == 0);
+  assert(getsockname(client, (struct sockaddr *)&client_addr, &client_len) == 0);
+  assert(getsockname(peer, (struct sockaddr *)&peer_addr, &peer_len) == 0);
+
+  const uint32_t mid = 0x123456u;
+  ike_session_t ike = {.nat_t = 1, .p1_aes = aes, .initial_qm_mid = mid, .skeyid_a_len = 20, .skeyid_e_len = 20};
+  memset(ike.icookie, 0x11, 8);
+  memset(ike.rcookie, 0x22, 8);
+  memset(ike.skeyid_a, 0x33, 20);
+  memset(ike.skeyid_e, 0x44, 20);
+  memset(ike.iv_phase1, 0x66, sizeof(ike.iv_phase1));
+  esp_keys_t esp = {.ike = &ike, .udp_encap = 1, .spi_i = 0x11223344, .spi_r = 0x55667788};
+  uint8_t qm3_plain[24] = {0}, qm3[128], notify[40] = {0}, hash_input[20], ack[128], rx[256];
+  util_write_be16(qm3_plain + 2, sizeof(qm3_plain));
+  size_t qm3_len = fixture_encrypt(&ike, qm3, mid, IKE_EXCH_QUICK, IKE_FLAG_COMMIT, qm3_plain, sizeof(qm3_plain), NULL);
+  size_t block = aes ? 16u : 8u;
+
+  notify[0] = IKE_PT_NOTIFY;
+  util_write_be16(notify + 2, 24);
+  util_write_be16(notify + 26, 16);
+  util_write_be32(notify + 28, 1);
+  notify[32] = 3;
+  notify[33] = 4;
+  util_write_be16(notify + 34, 16384);
+  util_write_be32(notify + 36, esp.spi_i);
+  util_write_be32(hash_input, mid);
+  memcpy(hash_input + 4, notify + 24, 16);
+  assert(prf_hmac_sha1(ike.skeyid_a, 20, hash_input, sizeof(hash_input), notify + 4) == 0);
+  notify[4] ^= 1;
+  size_t bad_len = fixture_encrypt(&ike, ack, mid, IKE_EXCH_QUICK, IKE_FLAG_COMMIT, notify, sizeof(notify),
+                                   qm3 + qm3_len - block);
+  assert(!ike_qm3_accept_chained_connected(&ike, &esp, ack + 4, bad_len - 4, qm3 + 4, qm3_len - 4));
+  util_write_be32(notify + 36, 0xaabbccddu);
+  memcpy(hash_input + 4, notify + 24, 16);
+  assert(prf_hmac_sha1(ike.skeyid_a, 20, hash_input, sizeof(hash_input), notify + 4) == 0);
+  bad_len = fixture_encrypt(&ike, ack, mid, IKE_EXCH_QUICK, IKE_FLAG_COMMIT, notify, sizeof(notify),
+                            qm3 + qm3_len - block);
+  assert(!ike_qm3_accept_chained_connected(&ike, &esp, ack + 4, bad_len - 4, qm3 + 4, qm3_len - 4));
+  util_write_be32(notify + 36, esp.spi_i);
+  memcpy(hash_input + 4, notify + 24, 16);
+  assert(prf_hmac_sha1(ike.skeyid_a, 20, hash_input, sizeof(hash_input), notify + 4) == 0);
+  size_t ack_len = fixture_encrypt(&ike, ack, mid, IKE_EXCH_QUICK, IKE_FLAG_COMMIT, notify, sizeof(notify),
+                                   qm3 + qm3_len - block);
+  assert(sendto(peer, ack, ack_len, 0, (struct sockaddr *)&client_addr, client_len) == (ssize_t)ack_len);
+
+  uint8_t aeskey[16], deskey[24];
+  assert(derive_aes128_key(ike.skeyid_e, aeskey) == 0);
+  assert(derive_3des_key(ike.skeyid_e, deskey) == 0);
+  assert(ike_qm3_finish_recv_loop(client, (struct sockaddr *)&peer_addr, peer_len, qm3 + 4, qm3_len - 4, rx,
+                                  sizeof(rx), 1, mid, aes, aeskey, deskey, ike.iv_phase1, &ike, &esp, 1) == 0);
+  close(peer);
+  close(client);
+}
+
+static void test_peer_qm(int aes, int commit, int translated) {
+  int client = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  int peer = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  assert(client >= 0 && peer >= 0);
+  struct sockaddr_in addr = {.sin_family = AF_INET};
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  assert(bind(peer, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  socklen_t addr_len = sizeof(addr);
+  assert(getsockname(peer, (struct sockaddr *)&addr, &addr_len) == 0);
+
+  ike_session_t ike = {.nat_t = 1,
+                       .p1_aes = aes,
+                       .esp_fd = client,
+                       .peer_len = addr_len,
+                       .initial_qm_mid = 10,
+                       .skeyid_a_len = 20,
+                       .skeyid_d_len = 20,
+                       .skeyid_e_len = 20};
+  memcpy(&ike.peer, &addr, addr_len);
+  memset(ike.icookie, 0x11, 8);
+  memset(ike.rcookie, 0x22, 8);
+  memset(ike.skeyid_a, 0x33, 20);
+  memset(ike.skeyid_d, 0x44, 20);
+  memset(ike.skeyid_e, 0x55, 20);
+  memset(ike.iv_phase1, 0x66, sizeof(ike.iv_phase1));
+  esp_keys_t esp = {.ike = &ike,
+                    .udp_encap = 1,
+                    .enc_key_len = 16,
+                    .spi_i = 0x11223344,
+                    .spi_r = 0x55667788,
+                    .seq_i = 19,
+                    .ip_src = {192, 0, 2, 1},
+                    .ip_dst = {192, 0, 2, 2}};
+  const uint32_t mid = 12, proposal_spi = 0x12345678;
+  uint8_t wire[512], raw[512], duplicate[512];
+  size_t len = fixture_info(&ike, wire, 10, 0, esp.spi_i, 1);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1);
+  len = fixture_info(&ike, wire, 11, 0, esp.spi_i, 0);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1);
+  len = fixture_info(&ike, wire, 10, 0, proposal_spi, 0);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1);
+  len = fixture_info(&ike, wire, 10, 0, esp.spi_i, 0);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 2);
+
+  uint8_t offer[160] = {0};
+  offer[0] = IKE_PT_SA;
+  util_write_be16(offer + 2, 24);
+  size_t sa_len = build_p2_esp_sa(offer + 28, sizeof(offer) - 28, proposal_spi);
+  offer[24] = IKE_PT_NONCE;
+  util_write_be16(offer + 26, sa_len + 4);
+  size_t ni = 28 + sa_len;
+  offer[ni] = IKE_PT_ID;
+  util_write_be16(offer + ni + 2, 20);
+  memset(offer + ni + 4, 0x77, 16);
+  size_t id = ni + 20;
+  offer[id] = IKE_PT_ID;
+  util_write_be16(offer + id + 2, 12);
+  offer[id + 4] = 1;
+  offer[id + 5] = 17;
+  util_write_be16(offer + id + 6, 1701);
+  memcpy(offer + id + 8, esp.ip_dst, 4);
+  offer[id + 16] = 1;
+  offer[id + 17] = 17;
+  util_write_be16(offer + id + 14, 12);
+  if (translated) {
+    const uint8_t negotiated[4] = {198, 51, 100, 20};
+    memcpy(ike.initial_qm_client_id, negotiated, sizeof(negotiated));
+    memcpy(offer + id + 20, negotiated, sizeof(negotiated));
+    offer[id + 23] ^= 1;
+    util_write_be16(offer + id + 18, 1701);
+    len = fixture_hash1_packet(&ike, wire, 14, IKE_EXCH_QUICK, 0, offer, id + 24, 0);
+    assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1);
+    assert(ike.peer_qm.state == IKE_PEER_QM_EMPTY);
+    offer[id + 23] ^= 1;
+  } else {
+    memcpy(offer + id + 20, esp.ip_src, 4);
+  }
+  util_write_be16(offer + id + 18, 443);
+  len = fixture_hash1_packet(&ike, wire, 13, IKE_EXCH_QUICK, 0, offer, id + 24, 0);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1);
+  assert(ike.peer_qm.state == IKE_PEER_QM_EMPTY);
+  util_write_be16(offer + id + 18, translated ? 1701 : 0);
+  len = fixture_hash1_packet(&ike, wire, mid, IKE_EXCH_QUICK, commit ? IKE_FLAG_COMMIT : 0, offer, id + 24, 0);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1);
+  assert(esp.spi_i == 0x11223344 && esp.seq_i == 19);
+  struct pollfd rx = {.fd = peer, .events = POLLIN};
+  assert(poll(&rx, 1, 500) == 1);
+  ssize_t n = recv(peer, raw, sizeof(raw), 0);
+  assert(n > 32 && util_read_be32(raw + 24) == mid);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1);
+  assert(poll(&rx, 1, 500) == 1);
+  assert(recv(peer, duplicate, sizeof(duplicate), 0) == n && memcmp(raw, duplicate, (size_t)n) == 0);
+
+  uint8_t qm2[2048], tail[16];
+  size_t qm2_len = 0;
+  assert(ike_control_decrypt(&ike, raw + 4, n - 4, wire + len - (aes ? 16 : 8), qm2, &qm2_len, tail) == 0);
+  size_t sa_end = 24 + util_read_be16(qm2 + 26);
+  const uint8_t *nr = qm2 + sa_end + 4;
+  uint32_t local_spi = util_read_be32(qm2 + 44);
+  assert(qm2[43] == 1 && local_spi != esp.spi_r && local_spi >= 256);
+  assert(qm2_len >= sa_end + 44);
+  uint8_t input[256], hash[20];
+  util_write_be32(input, mid);
+  memcpy(input + 4, offer + ni + 4, 16);
+  memcpy(input + 20, qm2 + 24, sa_end + 44 - 24);
+  assert(prf_hmac_sha1(ike.skeyid_a, 20, input, sa_end + 40, hash) == 0);
+  assert(mbedtls_ct_memcmp(hash, qm2 + 4, 20) == 0);
+  input[0] = 0;
+  util_write_be32(input + 1, mid);
+  memcpy(input + 5, offer + ni + 4, 16);
+  memcpy(input + 21, nr, 16);
+  uint8_t qm3[24] = {0};
+  util_write_be16(qm3 + 2, sizeof(qm3));
+  assert(prf_hmac_sha1(ike.skeyid_a, 20, input, 37, qm3 + 4) == 0);
+  qm3[4] ^= 1;
+  len = fixture_encrypt(&ike, wire, mid, IKE_EXCH_QUICK, 0, qm3, sizeof(qm3), tail);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1 && esp.seq_i == 19);
+  qm3[4] ^= 1;
+  len = fixture_encrypt(&ike, wire, mid, IKE_EXCH_QUICK, 0, qm3, sizeof(qm3), tail);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1);
+  if (commit) {
+    assert(esp.seq_i == 19);
+    len = fixture_info(&ike, wire, mid, 0, local_spi, 0);
+    assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 2);
+  }
+  assert(esp.spi_i == proposal_spi && esp.spi_r == local_spi && esp.seq_i == 1);
+  assert(ike.old_esp.spi_i == 0x11223344 && ike.old_esp.seq_i == 19);
+  input[0] = 3;
+  util_write_be32(input + 1, proposal_spi);
+  assert(prf_hmac_sha1(ike.skeyid_d, 20, input, 37, hash) == 0);
+  assert(memcmp(esp.enc_key, hash, 16) == 0);
+  esp.seq_i = 27;
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1 && esp.seq_i == 27);
+  len = fixture_info(&ike, wire, 14, 1, ike.old_esp.spi_i, 0);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1 && ike.old_esp.spi_i == 0);
+  len = fixture_info(&ike, wire, 15, 1, esp.spi_i, 1);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == 1 && !ike.peer_deleted);
+  len = fixture_info(&ike, wire, 15, 1, esp.spi_i, 0);
+  assert(ikev1_handle_datagram(&ike, &esp, wire, len) == -1 && ike.peer_deleted);
+  esp_keys_cleanup(&esp);
+  ikev1_cleanup(&ike);
+  close(client);
+  close(peer);
+}
+
 int main(void) {
+  test_qm_commit_ack_in_quick_mode(1);
+  test_qm_commit_ack_in_quick_mode(0);
+  test_peer_qm(1, 0, 0);
+  test_peer_qm(0, 1, 1);
   uint8_t sa[256];
   size_t n = build_p1_sa(sa, sizeof(sa), 0);
   assert(n == 120u && sa[15] == 4);
@@ -262,10 +527,26 @@ int main(void) {
            (ssize_t)sizeof(fake_esp));
     const uint8_t qm3_dummy[32] = {0};
     assert(ike_qm3_finish_recv_loop(fd_tx, (struct sockaddr *)&peer_addr, peer_len, qm3_dummy, sizeof(qm3_dummy), wire,
-                                    sizeof(wire), 1, 1u, 1, aeskey, NULL, ike.iv_phase1) == 0);
+                                    sizeof(wire), 1, 1u, 1, aeskey, NULL, ike.iv_phase1, &ike, &esp_del, 0) == 0);
     uint8_t rx_after[64];
     ssize_t rn = recv(fd_tx, rx_after, sizeof(rx_after), MSG_DONTWAIT);
     assert(rn == (ssize_t)sizeof(fake_esp) && memcmp(rx_after, fake_esp, sizeof(fake_esp)) == 0);
+
+    /* A fresh peer Quick Mode must remain queued for the shared control dispatcher. */
+    uint8_t peer_qm[4 + 28 + 32] = {0};
+    peer_qm[4 + 16] = IKE_PT_HASH;
+    peer_qm[4 + 17] = 0x10;
+    peer_qm[4 + 18] = IKE_EXCH_QUICK;
+    peer_qm[4 + 19] = IKE_FLAG_ENC;
+    util_write_be32(peer_qm + 4 + 20, 2u);
+    util_write_be32(peer_qm + 4 + 24, sizeof(peer_qm) - 4u);
+    assert(sendto(fd_rx, peer_qm, sizeof(peer_qm), 0, (const struct sockaddr *)&tx_addr, tx_len) ==
+           (ssize_t)sizeof(peer_qm));
+    assert(ike_qm3_finish_recv_loop(fd_tx, (struct sockaddr *)&peer_addr, peer_len, qm3_dummy, sizeof(qm3_dummy), wire,
+                                    sizeof(wire), 1, 1u, 1, aeskey, NULL, ike.iv_phase1, &ike, &esp_del, 0) == 0);
+    uint8_t queued_qm[sizeof(peer_qm)];
+    rn = recv(fd_tx, queued_qm, sizeof(queued_qm), MSG_DONTWAIT);
+    assert(rn == (ssize_t)sizeof(peer_qm) && memcmp(queued_qm, peer_qm, sizeof(peer_qm)) == 0);
 
     close(fd_tx);
     close(fd_rx);

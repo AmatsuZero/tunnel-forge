@@ -344,6 +344,8 @@ static void tunnel_close_active_session(const char *reason, int send_teardown) {
     esp_keys_cleanup(&g_state.esp);
     return;
   }
+  if (g_state.ike.peer_deleted)
+    send_teardown = 0;
   if (send_teardown && g_state.l2tp.tunnel_id != 0) {
     if (l2tp_send_teardown(g_state.ike.esp_fd, &g_state.esp, (struct sockaddr *)&g_state.ike.peer, g_state.ike.peer_len,
                            &g_state.l2tp) != 0) {
@@ -354,8 +356,11 @@ static void tunnel_close_active_session(const char *reason, int send_teardown) {
   if (send_teardown && g_state.esp.enc_key_len > 0) {
     ikev1_send_delete(&g_state.ike, &g_state.esp);
   }
+  int active_fd = g_state.ike.esp_fd;
   esp_keys_cleanup(&g_state.esp);
-  close(g_state.ike.esp_fd);
+  ikev1_cleanup(&g_state.ike);
+  if (active_fd >= 0)
+    close(active_fd);
   g_state.ike.esp_fd = -1;
   g_state.ready = 0;
 }
@@ -957,9 +962,24 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
         if (g_state.esp.udp_encap && esp_is_nat_keepalive_probe(esp_buf, (size_t)n)) {
           continue;
         }
+        int ike_rc = ikev1_handle_datagram(&g_state.ike, &g_state.esp, esp_buf, (size_t)n);
+        if (ike_rc < 0) {
+          exit_code = g_state.ike.peer_deleted ? TUNNEL_EXIT_PEER_CLOSED : TUNNEL_EXIT_NETWORK_LOST;
+          close_reason = "IKE control closed";
+          send_teardown = 0;
+          l2tp_stop = 1;
+          break;
+        }
+        if (ike_rc > 0)
+          continue;
         uint8_t plain[65536];
         size_t plain_len = sizeof(plain);
-        if (esp_try_decrypt(&g_state.esp, esp_buf, (size_t)n, plain, &plain_len) == 0 && plain_len > 0) {
+        int decrypt_rc = esp_try_decrypt(&g_state.esp, esp_buf, (size_t)n, plain, &plain_len);
+        if (decrypt_rc != 0) {
+          plain_len = sizeof(plain);
+          decrypt_rc = ikev1_try_old_esp(&g_state.ike, esp_buf, (size_t)n, plain, &plain_len);
+        }
+        if (decrypt_rc == 0 && plain_len > 0) {
           tunnel_liveness_on_inbound(&liveness, monotonic_ms());
           int dispatch_rc =
               l2tp_dispatch_incoming(g_state.ike.esp_fd, &g_state.esp, (struct sockaddr *)&g_state.ike.peer,

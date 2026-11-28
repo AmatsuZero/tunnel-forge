@@ -4,6 +4,21 @@
 #include <sys/socket.h>
 #include <unistd.h>
 int tunnel_should_stop(void) { return 0; }
+int ikev1_handle_datagram(ike_session_t *ike, esp_keys_t *esp, const uint8_t *wire, size_t len) {
+  (void)esp;
+  (void)wire;
+  (void)len;
+  assert(ike == NULL);
+  return 0;
+}
+int ikev1_try_old_esp(ike_session_t *ike, const uint8_t *wire, size_t len, uint8_t *out, size_t *out_len) {
+  (void)ike;
+  (void)wire;
+  (void)len;
+  (void)out;
+  (void)out_len;
+  return -1;
+}
 static int failure[3];
 void tunnel_set_failure(int kind, int code, int general_error) {
   failure[0] = kind;

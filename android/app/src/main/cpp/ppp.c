@@ -8,6 +8,7 @@
 #include "engine.h"
 #include "esp_udp.h"
 #include "ipv4_dataplane.h"
+#include "ikev1.h"
 #include "nat_t_keepalive.h"
 #include "ppp_mppe.h"
 #include "ppp_mschap.h"
@@ -180,7 +181,10 @@ static int recv_ppp(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, so
       return -1;
     }
 
-    if (esp->udp_encap && (nat_t_keepalive_is_probe(raw, (size_t)n) || (n >= 4 && util_read_be32(raw) == 0u)))
+    int ike_rc = ikev1_handle_datagram(esp->ike, esp, raw, (size_t)n);
+    if (ike_rc < 0)
+      return -2;
+    if (ike_rc > 0 || (esp->udp_encap && nat_t_keepalive_is_probe(raw, (size_t)n)))
       continue;
 
     uint8_t plain[4096];
@@ -192,7 +196,12 @@ static int recv_ppp(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, so
       plen = (size_t)n;
     } else {
       /* Decrypt failures are non-fatal: peer may send IKE/NAT-T noise on same socket. */
-      if (esp_try_decrypt(esp, raw, (size_t)n, plain, &plen) != 0) {
+      int decrypt_rc = esp_try_decrypt(esp, raw, (size_t)n, plain, &plen);
+      if (decrypt_rc != 0) {
+        plen = sizeof(plain);
+        decrypt_rc = ikev1_try_old_esp(esp->ike, raw, (size_t)n, plain, &plen);
+      }
+      if (decrypt_rc != 0) {
         char detail[160];
         esp_decrypt_last_fail_snprint(detail, sizeof(detail));
         tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv decrypt failed raw_len=%zd %s", n, detail);

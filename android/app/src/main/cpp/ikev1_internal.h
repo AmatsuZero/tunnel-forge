@@ -32,6 +32,7 @@
 #define IKE_EXCH_QUICK 32
 
 #define IKE_FLAG_ENC 0x01
+#define IKE_FLAG_COMMIT 0x02
 
 /* ISAKMP notify types (RFC 2408/2409) */
 #define IKE_N_INVALID_HASH_INFORMATION 23

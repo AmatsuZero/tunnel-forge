@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/random.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "tunnel_engine"
@@ -594,10 +595,22 @@ static int ike_is_duplicate_qm2_retransmit(int p1_aes, const uint8_t *aeskey, co
 }
 
 static long long ike_now_ms(void) {
-  struct timeval now;
-  gettimeofday(&now, NULL);
-  return ((long long)now.tv_sec * 1000ll) + ((long long)now.tv_usec / 1000ll);
+#ifdef CLOCK_MONOTONIC
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+#endif
+  struct timeval wall;
+  gettimeofday(&wall, NULL);
+  return (long long)wall.tv_sec * 1000 + wall.tv_usec / 1000;
 }
+
+static int ike_peer_qm_pending(const ike_peer_qm_t *q) {
+  return q->state == IKE_PEER_QM_WAIT_HASH3 || q->state == IKE_PEER_QM_WAIT_CONNECTED;
+}
+
+static int ike_qm3_accept_chained_connected(ike_session_t *ike, esp_keys_t *esp, const uint8_t *p, size_t len,
+                                             const uint8_t *qm3, size_t qm3_len);
 
 /**
  * Wait for QM3 completion: ignore duplicate server QM2 (common Libreswan retransmit), resend QM3.
@@ -606,11 +619,14 @@ static long long ike_now_ms(void) {
  */
 static int ike_qm3_finish_recv_loop(int fd, const struct sockaddr *peer, socklen_t peer_len, const uint8_t *qm3_pkt,
                                     size_t qm3_len, uint8_t *in, size_t in_cap, int prefix4500, uint32_t qm_mid,
-                                    int p1_aes, const uint8_t *aeskey, const uint8_t *deskey, const uint8_t *qm1_tail) {
+                                    int p1_aes, const uint8_t *aeskey, const uint8_t *deskey, const uint8_t *qm1_tail,
+                                    ike_session_t *ike, esp_keys_t *esp, int require_connected) {
   const long long idle_settle_ms = 1200ll;
   const long long max_total_ms = 6000ll;
   const int slice_ms = 250;
   int resend_count = 0;
+  int committed = !require_connected;
+  long long connected_at = 0;
 
   if (ike_send_qm3_payload(fd, peer, peer_len, qm3_pkt, qm3_len, prefix4500) != 0)
     return -1;
@@ -622,8 +638,12 @@ static int ike_qm3_finish_recv_loop(int fd, const struct sockaddr *peer, socklen
     long long now_ms = ike_now_ms();
     long long total_rem = max_total_ms - (now_ms - start_ms);
     long long settle_rem = idle_settle_ms - (now_ms - last_qm3_ms);
-    /* Bound each wait by both total deadline and idle-settle window so silent peers don't stall L2TP. */
-    long long rem_ms = total_rem < settle_rem ? total_rem : settle_rem;
+    /* Give a peer that just sent CONNECTED a short window to start a follow-up Quick Mode. */
+    if (connected_at)
+      settle_rem = 200 - (now_ms - connected_at);
+    long long rem_ms = !committed || ike_peer_qm_pending(&ike->peer_qm)
+                           ? total_rem
+                           : (total_rem < settle_rem ? total_rem : settle_rem);
     if (rem_ms <= 0ll)
       break;
     if (tunnel_should_stop()) {
@@ -655,9 +675,26 @@ static int ike_qm3_finish_recv_loop(int fd, const struct sockaddr *peer, socklen
       return -1;
     }
     if (prefix4500 && peek_n >= 4 && util_read_be32(in) != 0u) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                        "Quick Mode msg3: peer started ESP traffic early (%lld ms); proceeding to L2TP",
-                        ike_now_ms() - start_ms);
+      int authenticated = committed;
+      if (!authenticated) {
+        esp_keys_t probe = *esp;
+        esp_keys_reset_cache(&probe);
+        uint8_t plain[8192];
+        size_t plen = sizeof(plain);
+        authenticated = esp_try_decrypt(&probe, in, (size_t)peek_n, plain, &plen) == 0;
+        esp_keys_cleanup(&probe);
+        mbedtls_platform_zeroize(plain, sizeof(plain));
+      }
+      if (authenticated)
+        return 0;
+    }
+
+    const uint8_t *peek = in + (prefix4500 ? 4 : 0);
+    ssize_t peek_len = peek_n - (prefix4500 ? 4 : 0);
+    if (!require_connected && peek_len >= 28 && peek[17] == 0x10 && peek[18] == IKE_EXCH_QUICK &&
+        util_read_be32(peek + 24) == (uint32_t)peek_len && memcmp(peek, qm3_pkt, 16) == 0 &&
+        util_read_be32(peek + 20) != qm_mid) {
+      /* The next exchange belongs to the shared IKE dispatcher, not this QM3 wait. */
       return 0;
     }
 
@@ -683,14 +720,42 @@ static int ike_qm3_finish_recv_loop(int fd, const struct sockaddr *peer, socklen
     if (p[17] != 0x10)
       continue;
 
-    /* Informational reply (e.g. Initial-Contact/Connected) confirms peer accepted QM3. */
+    /* Only an authenticated CONNECTED for this exchange completes a Commit handshake. */
     if (p[18] == IKE_EXCH_INFO) {
-      ike_log_isakmp_summary("Quick Mode msg3 peer reply (Informational)", p, (int)nl);
-      return 0;
+      int rc = ikev1_handle_datagram(ike, esp, in, (size_t)n);
+      if (rc < 0)
+        return -1;
+      if (rc == 2 && util_read_be32(p + 20) == qm_mid) {
+        if (!require_connected)
+          return 0;
+        committed = 1;
+        if (!connected_at)
+          connected_at = ike_now_ms();
+      }
+      continue;
+    }
+
+    /* Some peers return CONNECTED as a fourth Quick Mode message, chained to our HASH(3). */
+    if (!committed && ike_qm3_accept_chained_connected(ike, esp, p, (size_t)nl, qm3_pkt, qm3_len)) {
+      committed = 1;
+      connected_at = ike_now_ms();
+      continue;
+    }
+
+    if (require_connected && p[18] == IKE_EXCH_QUICK && util_read_be32(p + 20) != qm_mid) {
+      int rc = ikev1_handle_datagram(ike, esp, in, (size_t)n);
+      if (rc < 0)
+        return -1;
+      if (ike_peer_qm_pending(&ike->peer_qm))
+        committed = 1;
+      if (ike->peer_qm.state == IKE_PEER_QM_INSTALLED)
+        return 0;
+      continue;
     }
 
     /* Resend HASH(3) on duplicate QM2 (Libreswan retransmit) up to cap so peer exits Quick Mode. */
-    if (p[18] == IKE_EXCH_QUICK && (p[19] & IKE_FLAG_ENC) && util_read_be32(p + 20) == qm_mid) {
+    if (p[18] == IKE_EXCH_QUICK && (p[19] & IKE_FLAG_ENC) && memcmp(p, qm3_pkt, 16) == 0 &&
+        util_read_be32(p + 20) == qm_mid) {
       if (ike_is_duplicate_qm2_retransmit(p1_aes, aeskey, deskey, qm1_tail, p, (int)nl, qm_mid)) {
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                           "Quick Mode: server msg2 retransmit while waiting for QM3 ack; resending HASH(3) (resend=%d)",
@@ -706,8 +771,11 @@ static int ike_qm3_finish_recv_loop(int fd, const struct sockaddr *peer, socklen
     ike_log_isakmp_summary("Quick Mode msg3 unexpected packet while waiting", p, (int)nl);
   }
 
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                    "Quick Mode msg3: finished settle wait (%lld ms) without Informational (ok)",
+  if (!committed) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode Commit: no authenticated completion within deadline");
+    return -1;
+  }
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "Quick Mode msg3: completed settle wait (%lld ms)",
                     ike_now_ms() - start_ms);
   return 0;
 }
@@ -1679,6 +1747,525 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
   mbedtls_platform_zeroize(keymat_c_r, sizeof(keymat_c_r));
 #endif
   return 0;
+}
+
+/* --- Authenticated control traffic on the shared NAT-T socket --- */
+
+static int ike_control_decrypt(const ike_session_t *ike, const uint8_t *p, size_t n, const uint8_t *chained_iv,
+                               uint8_t plain[2048], size_t *plain_len, uint8_t tail[16]) {
+  if (n < 28 || n > 2048 || util_read_be32(p + 24) != n || p[17] != 0x10 || p[16] != IKE_PT_HASH ||
+      (p[19] & IKE_FLAG_ENC) == 0 || (p[19] & ~(IKE_FLAG_ENC | IKE_FLAG_COMMIT)) != 0 || util_read_be32(p + 20) == 0 ||
+      memcmp(p, ike->icookie, 8) != 0 || memcmp(p + 8, ike->rcookie, 8) != 0 || ike->skeyid_a_len != 20 ||
+      ike->skeyid_e_len < 20)
+    return -1;
+  uint8_t key[24] = {0}, iv[16] = {0};
+  int key_rc = ike->p1_aes ? derive_aes128_key(ike->skeyid_e, key) : derive_3des_key(ike->skeyid_e, key);
+  if (key_rc != 0) {
+    mbedtls_platform_zeroize(key, sizeof(key));
+    return -1;
+  }
+  if (ike->p1_aes) {
+    qm_first_iv_aes(ike->iv_phase1, util_read_be32(p + 20), iv);
+  } else {
+    qm_first_iv_sha1(ike->iv_phase1, util_read_be32(p + 20), iv);
+  }
+  if (chained_iv != NULL)
+    memcpy(iv, chained_iv, ike->p1_aes ? 16u : 8u);
+  int rc = ike->p1_aes ? isakmp_aes128_decrypt(key, iv, p + 28, n - 28, plain, 2048, plain_len, tail)
+                       : isakmp_3des_decrypt(key, iv, p + 28, n - 28, plain, 2048, plain_len, tail);
+  mbedtls_platform_zeroize(key, sizeof(key));
+  return rc;
+}
+
+/* Payload headers, not the CBC padding, determine the authenticated length. */
+static size_t ike_control_payload_end(const uint8_t *plain, size_t len, size_t block) {
+  if (len < 24 || util_read_be16(plain + 2) != 24 || plain[1] != 0)
+    return 0;
+  size_t off = 24;
+  uint8_t type = plain[0];
+  while (type != IKE_PT_NONE) {
+    if (len - off < 4 || plain[off + 1] != 0)
+      return 0;
+    size_t pl = util_read_be16(plain + off + 2);
+    if (pl < 4 || pl > len - off)
+      return 0;
+    type = plain[off];
+    off += pl;
+  }
+  /* Both zero padding for aligned plaintext and a full padding block are used by peers. */
+  return len - off <= block ? off : 0;
+}
+
+static int ike_control_hash1(const ike_session_t *ike, uint32_t mid, const uint8_t *plain, size_t end) {
+  uint8_t input[2048], hash[20];
+  if (end < 24 || end > sizeof(input))
+    return -1;
+  util_write_be32(input, mid);
+  memcpy(input + 4, plain + 24, end - 24);
+  if (prf_hmac_sha1(ike->skeyid_a, 20, input, end - 20, hash) != 0)
+    return -1;
+  return mbedtls_ct_memcmp(hash, plain + 4, 20) == 0 ? 0 : -1;
+}
+
+static int ike_control_encrypt(const ike_session_t *ike, uint8_t exchange, uint32_t mid, uint8_t flags,
+                               const uint8_t *iv_in, const uint8_t *plain, size_t len, uint8_t *packet,
+                               size_t *packet_len, uint8_t tail[16]) {
+  if (len > 1900)
+    return -1;
+  uint8_t key[24] = {0}, iv[16] = {0};
+  int key_rc = ike->p1_aes ? derive_aes128_key(ike->skeyid_e, key) : derive_3des_key(ike->skeyid_e, key);
+  if (key_rc != 0) {
+    mbedtls_platform_zeroize(key, sizeof(key));
+    return -1;
+  }
+  memcpy(iv, iv_in, ike->p1_aes ? 16u : 8u);
+  size_t ctlen = 0;
+  int rc = ike->p1_aes ? isakmp_aes128_encrypt(key, iv, plain, len, packet + 28, &ctlen)
+                       : isakmp_3des_encrypt(key, iv, plain, len, packet + 28, &ctlen);
+  mbedtls_platform_zeroize(key, sizeof(key));
+  if (rc != 0)
+    return -1;
+  memcpy(tail, iv, ike->p1_aes ? 16u : 8u);
+  memcpy(packet, ike->icookie, 8);
+  memcpy(packet + 8, ike->rcookie, 8);
+  packet[16] = IKE_PT_HASH;
+  packet[17] = 0x10;
+  packet[18] = exchange;
+  packet[19] = IKE_FLAG_ENC | flags;
+  util_write_be32(packet + 20, mid);
+  *packet_len = 28 + ctlen;
+  util_write_be32(packet + 24, (uint32_t)*packet_len);
+  return 0;
+}
+
+static void ike_retire_old_esp(ike_session_t *ike) {
+  if (ike->old_esp.enc_key_len && ike_now_ms() >= ike->old_esp_until_ms) {
+    esp_keys_cleanup(&ike->old_esp);
+    ike->old_esp_until_ms = 0;
+  }
+}
+
+static void ike_peer_qm_install(ike_session_t *ike, esp_keys_t *esp) {
+  ike_peer_qm_t *q = &ike->peer_qm;
+  if (!ike_peer_qm_pending(q))
+    return;
+  esp_keys_cleanup(&ike->old_esp);
+  ike->old_esp = *esp; /* Move ownership of cached contexts, including replay counters. */
+  *esp = q->keys;
+  memset(&q->keys, 0, sizeof(q->keys));
+  esp->ike = ike;
+  ike->old_esp_until_ms = ike_now_ms() + 30000;
+  q->state = IKE_PEER_QM_INSTALLED;
+  mbedtls_platform_zeroize(q->ni, sizeof(q->ni));
+  mbedtls_platform_zeroize(q->nr, sizeof(q->nr));
+  mbedtls_platform_zeroize(q->iv, sizeof(q->iv));
+  tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "IKE control: authenticated peer Quick Mode installed");
+}
+
+/* Select only the existing L2TP policy: ESP AES128/3DES, SHA1, UDP transport, no PFS.
+ * Unknown security attributes and bundled protocols are rejected instead of silently downgraded. */
+static int ike_peer_transform(const uint8_t *t, size_t len, uint8_t *cipher, size_t *key_len) {
+  if (parse_qm_esp_transform(t, len, cipher, key_len) != 0)
+    return -1;
+  unsigned mode = 0, auth = 0, bits = 0;
+  for (size_t o = 8; o < len;) {
+    uint16_t tag = util_read_be16(t + o), val = util_read_be16(t + o + 2);
+    unsigned type = tag & 0x7fff;
+    size_t alen = (tag & 0x8000) ? 4 : 4 + val;
+    if (!(tag & 0x8000) && type != 2)
+      return -1;
+    switch (type) {
+    case 1:
+      if (val != 1 && val != 2)
+        return -1;
+      break; /* lifetime unit */
+    case 2:
+      if (!(tag & 0x8000) && (val == 0 || val > 8))
+        return -1;
+      break;
+    case 4:
+      if (mode)
+        return -1;
+      mode = val;
+      break;
+    case 5:
+      if (auth)
+        return -1;
+      auth = val;
+      break;
+    case 6:
+      if (bits)
+        return -1;
+      bits = val;
+      break;
+    default:
+      return -1; /* Includes PFS group, compression, and tunnel mode extensions. */
+    }
+    o += alen;
+  }
+  return mode == 4 && auth == 2 ? 0 : -1;
+}
+
+static size_t ike_peer_sa(const uint8_t *sa, size_t len, uint32_t spi, uint8_t out[512], uint32_t *peer_spi,
+                          uint8_t *cipher, size_t *key_len) {
+  if (len < 24 || util_read_be32(sa) != 1 || util_read_be32(sa + 4) != 1)
+    return 0;
+  const uint8_t *chosen_p = NULL, *chosen_t = NULL;
+  size_t chosen_len = 0;
+  unsigned prev_number = 0;
+  for (size_t o = 8; o < len;) {
+    if (len - o < 12)
+      return 0;
+    const uint8_t *p = sa + o;
+    size_t plen = util_read_be16(p + 2);
+    if (plen < 20 || plen > len - o || p[1] || p[4] <= prev_number || p[5] != 3 || p[6] != 4 ||
+        util_read_be32(p + 8) == 0 || p[7] == 0)
+      return 0;
+    prev_number = p[4];
+    unsigned count = 0;
+    for (size_t to = 12; to < plen;) {
+      if (plen - to < 8)
+        return 0;
+      const uint8_t *t = p + to;
+      size_t tl = util_read_be16(t + 2);
+      if (tl < 8 || tl > plen - to || t[1] || t[6] || t[7] || !t[4])
+        return 0;
+      uint8_t c = 0;
+      size_t kl = 0;
+      if (!chosen_t && tl <= 488 && ike_peer_transform(t, tl, &c, &kl) == 0) {
+        chosen_p = p;
+        chosen_t = t;
+        chosen_len = tl;
+        *cipher = c;
+        *key_len = kl;
+      }
+      to += tl;
+      count++;
+      if ((to == plen && t[0] != IKE_PT_NONE) || (to < plen && t[0] != IKE_PT_T))
+        return 0;
+    }
+    if (count != p[7])
+      return 0;
+    o += plen;
+    if ((o == len && p[0] != IKE_PT_NONE) || (o < len && p[0] != IKE_PT_P))
+      return 0;
+  }
+  if (!chosen_t)
+    return 0;
+  memcpy(out, sa, 8);
+  memcpy(out + 8, chosen_p, 12);
+  out[8] = IKE_PT_NONE;
+  out[15] = 1;
+  util_write_be16(out + 10, (uint16_t)(12 + chosen_len));
+  util_write_be32(out + 16, spi);
+  memcpy(out + 20, chosen_t, chosen_len);
+  out[20] = IKE_PT_NONE;
+  *peer_spi = util_read_be32(chosen_p + 8);
+  return 20 + chosen_len;
+}
+
+static int ike_l2tp_id(const uint8_t *p, size_t len, int gateway) {
+  return len == 12 && p[4] == 1 && p[5] == 17 &&
+         (util_read_be16(p + 6) == 1701 || (!gateway && util_read_be16(p + 6) == 0));
+}
+
+static void ike_log_peer_selector(unsigned index, const uint8_t *p, size_t len, const esp_keys_t *esp,
+                                  const ike_session_t *ike) {
+  if (len < 8)
+    return;
+  int ipv4_host = p[4] == 1 && len == 12;
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                    "IKE control selector %u: type=%u protocol=%u port=%u length=%zu peer_match=%d local_match=%d any=%d initial_match=%d",
+                    index, (unsigned)p[4], (unsigned)p[5], (unsigned)util_read_be16(p + 6), len,
+                    ipv4_host && memcmp(p + 8, esp->ip_dst, 4) == 0,
+                    ipv4_host && memcmp(p + 8, esp->ip_src, 4) == 0,
+                    ipv4_host && util_read_be32(p + 8) == 0,
+                    ipv4_host && memcmp(p + 8, ike->initial_qm_client_id, 4) == 0);
+}
+
+static int ike_peer_qm_start(ike_session_t *ike, esp_keys_t *esp, const uint8_t *p, size_t len, const uint8_t *plain,
+                             size_t end, const uint8_t tail[16]) {
+  uint32_t mid = util_read_be32(p + 20);
+  if (mid == ike->initial_qm_mid || ike_peer_qm_pending(&ike->peer_qm) || ike->old_esp.enc_key_len ||
+      ike->peer_qm_history_len == 64)
+    return 1;
+  for (size_t i = 0; i < ike->peer_qm_history_len; i++)
+    if (ike->peer_qm_history[i] == mid)
+      return 1;
+  const uint8_t *sa = NULL, *ni = NULL, *ids[2] = {0};
+  size_t sa_len = 0, ni_len = 0, id_len[2] = {0};
+  unsigned id_count = 0, nat_oa_count = 0;
+  size_t o = 24;
+  uint8_t type = plain[0];
+  while (type) {
+    size_t pl = util_read_be16(plain + o + 2);
+    if (type == IKE_PT_SA && !sa && o == 24) {
+      sa = plain + o + 4;
+      sa_len = pl - 4;
+    } else if (type == IKE_PT_NONCE && !ni) {
+      ni = plain + o + 4;
+      ni_len = pl - 4;
+    } else if (type == IKE_PT_ID && id_count < 2) {
+      ids[id_count] = plain + o;
+      id_len[id_count++] = pl;
+    } else if (type == 21 && pl == 12 && plain[o + 4] == 1) { /* NAT-OA: authenticated IPv4, not a selector. */
+      nat_oa_count++;
+    } else
+      return 1;
+    type = plain[o];
+    o += pl;
+  }
+  if (o != end || !sa || ni_len < 8 || ni_len > 64 || id_count != 2 ||
+      !ike_l2tp_id(ids[0], id_len[0], 1) || memcmp(ids[0] + 8, esp->ip_dst, 4) != 0 ||
+      !ike_l2tp_id(ids[1], id_len[1], 0) ||
+      (memcmp(ids[1] + 8, esp->ip_src, 4) != 0 &&
+       (ike->initial_qm_client_id[0] == 0 || memcmp(ids[1] + 8, ike->initial_qm_client_id, 4) != 0))) {
+    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                      "IKE control: authenticated QM1 has unsupported L2TP selectors/payloads (IDs=%u SA=%d nonce_length=%zu) NAT_OA=%u",
+                      id_count, sa != NULL, ni_len, nat_oa_count);
+    for (unsigned i = 0; i < id_count; i++)
+      ike_log_peer_selector(i, ids[i], id_len[i], esp, ike);
+    return 1;
+  }
+  ike_peer_qm_t q = {0};
+  uint32_t spi;
+  if (getrandom(&spi, sizeof(spi), 0) != sizeof(spi) || spi < 256 || spi == esp->spi_r ||
+      getrandom(q.nr, sizeof(q.nr), 0) != sizeof(q.nr))
+    return -1;
+  uint8_t selected[512], cipher = 0;
+  size_t key_len = 0;
+  uint32_t peer_spi = 0;
+  size_t selected_len = ike_peer_sa(sa, sa_len, spi, selected, &peer_spi, &cipher, &key_len);
+  if (!selected_len || peer_spi == esp->spi_i) {
+    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                      "IKE control: authenticated QM1 has no supported ESP transport transform");
+    return 1;
+  }
+  uint8_t reply[1024] = {0};
+  reply[0] = IKE_PT_SA;
+  util_write_be16(reply + 2, 24);
+  o = 24;
+  reply[o] = IKE_PT_NONCE;
+  util_write_be16(reply + o + 2, (uint16_t)(selected_len + 4));
+  memcpy(reply + o + 4, selected, selected_len);
+  o += selected_len + 4;
+  reply[o] = IKE_PT_ID;
+  util_write_be16(reply + o + 2, 20);
+  memcpy(reply + o + 4, q.nr, 16);
+  o += 20;
+  reply[o] = IKE_PT_ID;
+  util_write_be16(reply + o + 2, (uint16_t)id_len[0]);
+  memcpy(reply + o + 4, ids[0] + 4, id_len[0] - 4);
+  o += id_len[0];
+  reply[o] = IKE_PT_NONE;
+  util_write_be16(reply + o + 2, (uint16_t)id_len[1]);
+  memcpy(reply + o + 4, ids[1] + 4, id_len[1] - 4);
+  o += id_len[1];
+  uint8_t input[1100], hash[20];
+  util_write_be32(input, mid);
+  memcpy(input + 4, ni, ni_len);
+  memcpy(input + 4 + ni_len, reply + 24, o - 24);
+  if (prf_hmac_sha1(ike->skeyid_a, 20, input, 4 + ni_len + o - 24, hash) != 0)
+    return -1;
+  memcpy(reply + 4, hash, 20);
+  q.mid = mid;
+  q.require_connected = (p[19] & IKE_FLAG_COMMIT) != 0;
+  q.ni_len = ni_len;
+  memcpy(q.ni, ni, ni_len);
+  q.state = IKE_PEER_QM_WAIT_HASH3;
+  q.started_ms = ike_now_ms();
+  if (ike_install_esp_keymat(&q.keys, ike->skeyid_d, ike->skeyid_d_len, spi, peer_spi, q.ni, q.ni_len, q.nr,
+                             sizeof(q.nr), cipher, key_len, esp->ip_src, esp->ip_dst) != 0 ||
+      ike_control_encrypt(ike, IKE_EXCH_QUICK, mid, q.require_connected ? IKE_FLAG_COMMIT : 0, tail, reply, o, q.reply,
+                          &q.reply_len, q.iv) != 0) {
+    mbedtls_platform_zeroize(&q, sizeof(q));
+    return -1;
+  }
+  q.keys.udp_encap = 1;
+  q.keys.ike = ike;
+  memcpy(q.request, p, len);
+  q.request_len = len;
+  int rc =
+      ike_send_qm3_payload(ike->esp_fd, (struct sockaddr *)&ike->peer, ike->peer_len, q.reply, q.reply_len, ike->nat_t);
+  if (rc == 0) {
+    esp_keys_cleanup(&ike->peer_qm.keys);
+    mbedtls_platform_zeroize(&ike->peer_qm, sizeof(ike->peer_qm));
+    ike->peer_qm = q;
+    ike->peer_qm_history[ike->peer_qm_history_len++] = mid;
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
+                      "IKE control: authenticated peer QM1 accepted; QM2 sent; awaiting HASH(3)");
+  }
+  mbedtls_platform_zeroize(&q, sizeof(q));
+  mbedtls_platform_zeroize(reply, sizeof(reply));
+  return rc == 0 ? 1 : -1;
+}
+
+static int ike_control_info(ike_session_t *ike, esp_keys_t *esp, uint32_t mid, const uint8_t *plain, size_t end) {
+  int connected = 0, active_delete = 0, old_delete = 0;
+  uint8_t type = plain[0];
+  for (size_t o = 24; o < end;) {
+    const uint8_t *b = plain + o + 4;
+    size_t pl = util_read_be16(plain + o + 2), bl = pl - 4;
+    if (type == IKE_PT_NOTIFY) {
+      if (bl < 8 || util_read_be32(b) != 1 || b[5] > bl - 8)
+        return 1;
+      unsigned nt = util_read_be16(b + 6);
+      if (nt == 16384) {
+        const esp_keys_t *keys =
+            mid == ike->peer_qm.mid && ike_peer_qm_pending(&ike->peer_qm) ? &ike->peer_qm.keys : esp;
+        if (b[4] == 3 && b[5]) {
+          if (b[5] != 4)
+            return 1;
+          uint32_t spi = util_read_be32(b + 8);
+          if (spi != keys->spi_i && spi != keys->spi_r)
+            return 1;
+        } else if (b[4] == 1 && b[5]) {
+          if (b[5] != 16 || memcmp(b + 8, ike->icookie, 8) || memcmp(b + 16, ike->rcookie, 8))
+            return 1;
+        } else if (b[4] != 1 && b[4] != 3)
+          return 1;
+        connected = 1;
+      } else if (nt < 16384 && (mid == ike->initial_qm_mid || mid == ike->peer_qm.mid))
+        active_delete = 1;
+    } else if (type == IKE_PT_DELETE) {
+      if (bl < 8 || util_read_be32(b) != 1 || !b[5])
+        return 1;
+      size_t count = util_read_be16(b + 6), spi_len = b[5];
+      if (!count || count > (bl - 8) / spi_len || count * spi_len != bl - 8)
+        return 1;
+      for (size_t j = 0; j < count; j++) {
+        const uint8_t *s = b + 8 + j * spi_len;
+        if (b[4] == 1 && spi_len == 16 && memcmp(s, ike->icookie, 8) == 0 && memcmp(s + 8, ike->rcookie, 8) == 0)
+          active_delete = 1;
+        else if (b[4] == 3 && spi_len == 4) {
+          uint32_t spi = util_read_be32(s);
+          if (spi == esp->spi_i || spi == esp->spi_r)
+            active_delete = 1;
+          if (spi == ike->old_esp.spi_i || spi == ike->old_esp.spi_r)
+            old_delete = 1;
+        }
+      }
+    } else
+      return 1;
+    type = plain[o];
+    o += pl;
+  }
+  if (old_delete)
+    esp_keys_cleanup(&ike->old_esp);
+  if (active_delete) {
+    ike->peer_deleted = 1;
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "IKE control: authenticated active-SA teardown");
+    return -1;
+  }
+  if (connected && mid == ike->peer_qm.mid && ike_peer_qm_pending(&ike->peer_qm)) {
+    ike->peer_qm.connected = 1;
+    if (ike->peer_qm.state == IKE_PEER_QM_WAIT_CONNECTED)
+      ike_peer_qm_install(ike, esp);
+    return 2;
+  }
+  if (connected && mid == ike->initial_qm_mid) {
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "IKE control: authenticated CONNECTED for initial Quick Mode");
+    return 2;
+  }
+  return 1;
+}
+
+static int ike_qm3_accept_chained_connected(ike_session_t *ike, esp_keys_t *esp, const uint8_t *p, size_t len,
+                                             const uint8_t *qm3, size_t qm3_len) {
+  const size_t block = ike->p1_aes ? 16u : 8u;
+  if (len < 28 || p[18] != IKE_EXCH_QUICK || p[19] != (IKE_FLAG_ENC | IKE_FLAG_COMMIT) ||
+      util_read_be32(p + 20) != ike->initial_qm_mid || qm3_len < 28 + block)
+    return 0;
+  uint8_t plain[2048], tail[16];
+  size_t plen = 0;
+  if (ike_control_decrypt(ike, p, len, qm3 + qm3_len - block, plain, &plen, tail) != 0)
+    return 0;
+  size_t end = ike_control_payload_end(plain, plen, block);
+  /* Limit this compatibility case to a single CONNECTED notification for the initial SA. */
+  int accepted = end >= 36 && plain[0] == IKE_PT_NOTIFY && plain[24] == IKE_PT_NONE &&
+                 util_read_be16(plain + 34) == 16384 &&
+                 ike_control_hash1(ike, ike->initial_qm_mid, plain, end) == 0 &&
+                 ike_control_info(ike, esp, ike->initial_qm_mid, plain, end) == 2;
+  mbedtls_platform_zeroize(plain, sizeof(plain));
+  return accepted;
+}
+
+int ikev1_handle_datagram(ike_session_t *ike, esp_keys_t *esp, const uint8_t *wire, size_t len) {
+  if (!ike || !esp || !wire || !ike->nat_t || !ike->skeyid_a_len)
+    return 0;
+  const uint8_t *p = wire;
+  size_t n = len;
+  if (n >= 4 && util_read_be32(p) == 0) {
+    p += 4;
+    n -= 4;
+  } else if (n < 28 || p[17] != 0x10 || util_read_be32(p + 24) != n || memcmp(p, ike->icookie, 8) != 0 ||
+             memcmp(p + 8, ike->rcookie, 8) != 0)
+    return 0;
+  ike_retire_old_esp(ike);
+  if (n < 28 || n > 2048)
+    return 1;
+  uint32_t mid = util_read_be32(p + 20);
+  ike_peer_qm_t *q = &ike->peer_qm;
+  if (q->state != IKE_PEER_QM_EMPTY && ike_now_ms() - q->started_ms >= 30000) {
+    esp_keys_cleanup(&q->keys);
+    mbedtls_platform_zeroize(q, sizeof(*q));
+  }
+  if (p[18] == IKE_EXCH_QUICK && q->state && mid == q->mid) {
+    if (n == q->request_len && memcmp(p, q->request, n) == 0)
+      return ike_send_qm3_payload(ike->esp_fd, (struct sockaddr *)&ike->peer, ike->peer_len, q->reply, q->reply_len,
+                                  ike->nat_t) == 0
+                 ? 1
+                 : -1;
+    if (q->state != IKE_PEER_QM_WAIT_HASH3)
+      return 1;
+    uint8_t plain[2048], tail[16], input[85] = {0}, hash[20];
+    size_t plen = 0;
+    if (ike_control_decrypt(ike, p, n, q->iv, plain, &plen, tail) != 0 ||
+        ike_control_payload_end(plain, plen, ike->p1_aes ? 16 : 8) != 24 || plain[0] != IKE_PT_NONE)
+      return 1;
+    util_write_be32(input + 1, mid);
+    memcpy(input + 5, q->ni, q->ni_len);
+    memcpy(input + 5 + q->ni_len, q->nr, 16);
+    if (prf_hmac_sha1(ike->skeyid_a, 20, input, 5 + q->ni_len + 16, hash) != 0 ||
+        mbedtls_ct_memcmp(hash, plain + 4, 20) != 0)
+      return 1;
+    if (q->require_connected && !q->connected)
+      q->state = IKE_PEER_QM_WAIT_CONNECTED;
+    else
+      ike_peer_qm_install(ike, esp);
+    return 1;
+  }
+  uint8_t plain[2048], tail[16];
+  size_t plen = 0;
+  if ((p[18] != IKE_EXCH_INFO && p[18] != IKE_EXCH_QUICK) ||
+      ike_control_decrypt(ike, p, n, NULL, plain, &plen, tail) != 0)
+    return 1;
+  size_t end = ike_control_payload_end(plain, plen, ike->p1_aes ? 16 : 8);
+  if (!end || ike_control_hash1(ike, mid, plain, end) != 0)
+    return 1;
+  int rc = p[18] == IKE_EXCH_INFO ? ike_control_info(ike, esp, mid, plain, end)
+                                  : ike_peer_qm_start(ike, esp, p, n, plain, end, tail);
+  mbedtls_platform_zeroize(plain, sizeof(plain));
+  return rc;
+}
+
+int ikev1_try_old_esp(ike_session_t *ike, const uint8_t *wire, size_t len, uint8_t *out, size_t *out_len) {
+  if (!ike)
+    return -1;
+  ike_retire_old_esp(ike);
+  if (!ike->old_esp.enc_key_len || len < 4 || util_read_be32(wire) != ike->old_esp.spi_r)
+    return -1;
+  return esp_try_decrypt(&ike->old_esp, wire, len, out, out_len);
+}
+
+void ikev1_cleanup(ike_session_t *ike) {
+  if (!ike)
+    return;
+  int fd = ike->esp_fd;
+  esp_keys_cleanup(&ike->peer_qm.keys);
+  esp_keys_cleanup(&ike->old_esp);
+  mbedtls_platform_zeroize(ike, sizeof(*ike));
+  ike->esp_fd = fd;
 }
 
 /* --- IKEv1 Main Mode + Quick Mode until ESP keys and udp_encap socket are ready --- */
@@ -2685,6 +3272,9 @@ qm2_received:
   ike_hex_dump("QM msg2 inner", dec_qm, dec_len, 96);
 
   const uint8_t *nr_qm = NULL;
+  const uint8_t *qm2_ids[2] = {0};
+  size_t qm2_id_lens[2] = {0};
+  unsigned qm2_id_count = 0;
   size_t nr_qm_len = 0;
   const uint8_t *hash2 = NULL;
   size_t hash2_len = 0;
@@ -2718,6 +3308,12 @@ qm2_received:
       } else if (cur == IKE_PT_NONCE && nr_qm == NULL) {
         nr_qm = bd;
         nr_qm_len = bl;
+      } else if (cur == IKE_PT_ID && qm2_id_count < 3) {
+        if (qm2_id_count < 2) {
+          qm2_ids[qm2_id_count] = dec_qm + walk;
+          qm2_id_lens[qm2_id_count] = pl;
+        }
+        qm2_id_count++;
       }
       uint8_t next = dec_qm[walk];
       walk += pl;
@@ -2791,6 +3387,16 @@ qm2_received:
     goto fail_fd;
   }
   tunnel_log("Quick Mode: HASH(2) ok");
+  /* Some NAT-T gateways use their view of the client's address when initiating a new SA.
+   * Bind that address to the authenticated initial QM2 and the same gateway's UDP/1701 selector. */
+  if (qm2_id_count == 2 && ike_l2tp_id(qm2_ids[0], qm2_id_lens[0], 0) &&
+      ike_l2tp_id(qm2_ids[1], qm2_id_lens[1], 1) && memcmp(qm2_ids[1] + 8, ip_peer, 4) == 0 &&
+      qm2_ids[0][8] > 0 && qm2_ids[0][8] < 224) {
+    memcpy(ike->initial_qm_client_id, qm2_ids[0] + 8, 4);
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE control initial client selector: matches local=%d",
+                      memcmp(ike->initial_qm_client_id, ip_us, 4) == 0);
+  }
+  const int require_connected = (in[19] & IKE_FLAG_COMMIT) != 0;
 
   uint8_t h3in[1 + 4 + 16 + 64];
   size_t h3l = 0;
@@ -2841,7 +3447,7 @@ qm2_received:
   pkt[o++] = IKE_PT_HASH; /* first encrypted payload is HASH(3) */
   pkt[o++] = 0x10;
   pkt[o++] = IKE_EXCH_QUICK;
-  pkt[o++] = IKE_FLAG_ENC;
+  pkt[o++] = IKE_FLAG_ENC | (require_connected ? IKE_FLAG_COMMIT : 0);
   util_write_be32(pkt + o, qm_mid);
   o += 4;
   len_mark = o;
@@ -2850,12 +3456,6 @@ qm2_received:
   o += c3l;
   util_write_be32(pkt + len_mark, (uint32_t)o);
   tunnel_log("IKE Quick Mode msg3 -> %zu bytes", o);
-  if (ike_qm3_finish_recv_loop(fd, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, sizeof(in), prefix,
-                               qm_mid, ike->p1_aes, aeskey, deskey, qm1_tail) != 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode msg3: send or recv loop failed");
-    goto fail_fd;
-  }
-
   if (!use4500) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                       "IKE: NAT-T was not negotiated; raw ESP requires root (impossible on Android). "
@@ -2883,11 +3483,19 @@ qm2_received:
   ike->skeyid_e_len = sizeof(skeyid_e);
   memcpy(ike->iv_phase1, p1_last_block, sizeof(ike->iv_phase1));
   ike->nat_t = use4500 ? 1 : 0;
+  ike->initial_qm_mid = qm_mid;
+  esp->ike = ike;
+
+  if (ike_qm3_finish_recv_loop(fd, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, sizeof(in), prefix,
+                               qm_mid, ike->p1_aes, aeskey, deskey, qm1_tail, ike, esp, require_connected) != 0) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode msg3: send or authenticated completion failed");
+    goto fail_fd;
+  }
 
   mbedtls_ctr_drbg_free(&ctr);
   mbedtls_entropy_free(&entropy);
-  tunnel_log("IKE+QM ok spi_i=%08x spi_r=%08x cipher=%s udp_encap=%d", (unsigned)spi_i, (unsigned)spi_r,
-             esp->cipher == ESP_CIPHER_3DES_CBC ? "3DES-CBC" : "AES-128-CBC", esp->udp_encap);
+  tunnel_log("IKE+QM ok inbound_spi=%08x outbound_spi=%08x cipher=%s udp_encap=%d", (unsigned)esp->spi_r,
+             (unsigned)esp->spi_i, esp->cipher == ESP_CIPHER_3DES_CBC ? "3DES-CBC" : "AES-128-CBC", esp->udp_encap);
   tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE QM SA map: outbound_spi=%08x inbound_spi=%08x profile=%s",
                     (unsigned)esp->spi_i, (unsigned)esp->spi_r, esp->outbound_profile ? "alt-direction" : "primary");
   tunnel_engine_log(
@@ -2902,6 +3510,9 @@ fail_fd:
     close(fd);
   }
 fail_early:
+  ikev1_cleanup(ike);
+  ike->esp_fd = -1;
+  esp_keys_cleanup(esp);
   tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE ipsec_negotiate failed (scroll up for tunnel_engine)");
   mbedtls_ctr_drbg_free(&ctr);
   mbedtls_entropy_free(&entropy);

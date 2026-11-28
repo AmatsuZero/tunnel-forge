@@ -41,6 +41,21 @@ void tunnel_engine_log(int p, const char *tag, const char *fmt, ...) {
   (void)fmt;
 }
 #ifdef _WIN32
+int ikev1_handle_datagram(ike_session_t *ike, esp_keys_t *esp, const uint8_t *wire, size_t len) {
+  (void)esp;
+  (void)wire;
+  (void)len;
+  assert(ike == NULL);
+  return 0;
+}
+int ikev1_try_old_esp(ike_session_t *ike, const uint8_t *wire, size_t len, uint8_t *out, size_t *out_len) {
+  (void)ike;
+  (void)wire;
+  (void)len;
+  (void)out;
+  (void)out_len;
+  return -1;
+}
 int esp_try_decrypt(esp_keys_t *k, const uint8_t *in, size_t in_len, uint8_t *out, size_t *out_len) {
   (void)k;
   (void)in;

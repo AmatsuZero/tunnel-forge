@@ -7,6 +7,7 @@
 
 #include "engine.h"
 #include "esp_udp.h"
+#include "ikev1.h"
 #include "l2tp_avps.h"
 #include "nat_t_keepalive.h"
 #include "ppp.h"
@@ -185,6 +186,14 @@ static int recv_plain(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt, int *use
       continue;
     }
 
+    int ike_rc = ikev1_handle_datagram(esp->ike, esp, raw, (size_t)n);
+    if (ike_rc < 0)
+      return -1;
+    if (ike_rc > 0) {
+      stats.skip_ike++;
+      continue;
+    }
+
     if (n >= 8 && s_recv_plain_info_budget > 0) {
       s_recv_plain_info_budget--;
       uint32_t w0 = util_read_be32(raw);
@@ -230,6 +239,10 @@ static int recv_plain(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt, int *use
       return (int)plen;
     }
     stats.decrypt_fail_primary++;
+
+    plen = out_cap;
+    if (ikev1_try_old_esp(esp->ike, raw, (size_t)n, out, &plen) == 0)
+      return (int)plen;
 
     if (esp_alt != NULL) {
       plen = out_cap;
@@ -651,6 +664,8 @@ static int l2tp_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockad
   uint16_t mt = 0;
   /* First SCCRP can be slow on loaded xl2tpd / lossy Wi-Fi; runtime saw rx=0 @ 8s with no decrypt attempts. */
   int ilen = recv_ctrl_update_nr(esp_fd, esp, NULL, in, sizeof(in), 15000, s, &mt, NULL, NULL, NULL);
+  if (ilen < 0 && esp->ike && esp->ike->peer_deleted)
+    return -1;
   if (ilen < 0) {
     struct profile_try {
       int swap_direction;

@@ -13,6 +13,8 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+struct ike_session;
+
 enum {
   ESP_CIPHER_3DES_CBC = 3,
   ESP_CIPHER_AES_CBC = 12,
@@ -40,6 +42,8 @@ typedef struct {
 } esp_crypto_cache_t;
 
 typedef struct {
+  /** Owner of the IKE control plane on this ESP socket; NULL for plaintext/PPTP. */
+  struct ike_session *ike;
   // Outbound and inbound keys are stored back-to-back: 16+16 for AES or
   // 24+24 for 3DES.
   uint8_t enc_key[48];
