@@ -11,6 +11,11 @@ pluginManagement {
     includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
 
     repositories {
+        // Prefer the mirror for Android build tools; keep AndroidX multiplatform on Google.
+        maven("https://maven.aliyun.com/repository/google") {
+            name = "AliyunAndroidTools"
+            content { includeGroupByRegex("""com\.android(\..*)?""") }
+        }
         google()
         mavenCentral()
         gradlePluginPortal()

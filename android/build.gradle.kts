@@ -7,6 +7,15 @@ plugins {
 
 allprojects {
     repositories {
+        maven("https://maven.aliyun.com/repository/google") {
+            name = "AliyunAndroid"
+            content {
+                includeGroupByRegex("""com\.android(\..*)?""")
+                includeModule("androidx.core", "core-ktx")
+                includeModule("androidx.work", "work-runtime-ktx")
+                includeModule("androidx.test", "runner")
+            }
+        }
         google()
         mavenCentral()
     }
